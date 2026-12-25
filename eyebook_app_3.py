@@ -6,7 +6,15 @@ import string
 import os
 import html
 from functools import wraps
+import cloudinary
+import cloudinary.uploader
 
+cloudinary.config(
+    cloud_name=os.environ.get("CLOUDINARY_CLOUD_NAME"),
+    api_key=os.environ.get("CLOUDINARY_API_KEY"),
+    api_secret=os.environ.get("CLOUDINARY_API_SECRET"),
+    secure=True
+)
 app = Flask(__name__)
 app.secret_key = "change-this-to-a-long-random-secret-before-public-hosting"
 DB_NAME = "eyebook.db"
@@ -90,16 +98,14 @@ def setup():
         con.execute("CREATE INDEX IF NOT EXISTS dm_pair_idx ON direct_messages(sender_id, receiver_id, id)")
 
 
-def login_required(fn):
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        if "user_id" not in session:
-            return redirect(url_for("login"))
-        return fn(*args, **kwargs)
-    return wrapper
-
-
 def save_uploaded_image(file_obj):
+    if not file_obj or not file_obj.filename:
+        return None
+    ext = file_obj.filename.rsplit(".", 1)[-1].lower() if "." in file_obj.filename else ""
+    if ext not in ALLOWED_EXTS:
+        return False
+    res = cloudinary.uploader.upload(file_obj, folder="eyebook")
+    return res["secure_url"]
     if not file_obj or not file_obj.filename:
         return None
     ext = file_obj.filename.rsplit(".", 1)[-1].lower() if "." in file_obj.filename else ""
@@ -280,9 +286,9 @@ def feed():
 
     posts_html = ""
     for p in posts:
-        pic_html = f'<img class="avatar" src="/uploads/{html.escape(p["profile_pic"])}">' if p["profile_pic"] else '<span class="avatar" style="display:inline-flex;align-items:center;justify-content:center">👤</span>'
+        pic_html = f'<img class="avatar" src="{html.escape(p["profile_pic"])}">' if p["profile_pic"] else '<span class="avatar" style="display:inline-flex;align-items:center;justify-content:center">👤</span>'
         caption_html = f'<p style="white-space:pre-wrap;overflow-wrap:anywhere">{html.escape(p["caption"])}</p>' if p["caption"] else ""
-        img_html = f'<img class="post-img" src="/uploads/{html.escape(p["image_file"])}">' if p["image_file"] else ""
+        img_html = f'<img class="post-img" src="{html.escape(p["image_file"])}">' if p["image_file"] else ""
         like_cls = "liked" if p["i_liked"] else "secondary"
         like_label = f'❤️ Liked ({p["like_count"]})' if p["i_liked"] else f'👍 Like ({p["like_count"]})'
 
@@ -504,11 +510,12 @@ def api_direct_messages(other_id):
     return jsonify([dict(row) for row in rows])
 
 
-@app.route("/uploads/<filename>")
+@app.route("/uploads/<path:filename>")
 @login_required
 def uploaded_file(filename):
+    if filename.startswith("http"):
+        return redirect(filename)
     return send_from_directory(UPLOAD_DIR, filename)
-
 
 @app.route("/profile", methods=["GET", "POST"])
 @login_required
@@ -522,7 +529,7 @@ def profile():
             con.execute("UPDATE users SET profile_pic=? WHERE id=?", (filename, session["user_id"]))
     with db() as con:
         u = con.execute("SELECT username,profile_pic FROM users WHERE id=?", (session["user_id"],)).fetchone()
-    pic = '<img class="avatar" style="width:90px;height:90px" src="/uploads/' + html.escape(u["profile_pic"]) + '">' if u["profile_pic"] else ""
+    pic = '<img class="avatar" style="width:90px;height:90px" src="' + html.escape(u["profile_pic"]) + '">' if u["profile_pic"] else ""
     html_out = '<div class="card"><h2>My Profile</h2>' + pic + '<h3>' + html.escape(u["username"]) + '</h3><form method="post" enctype="multipart/form-data"><p>Profile Picture (সর্বোচ্চ ২ MB)</p><input type="file" name="photo" accept="image/*" required><button>ছবি আপলোড</button></form></div>'
     return render_template_string(PAGE, content=html_out)
 
@@ -536,7 +543,7 @@ def people():
         sent = {r["receiver_id"] for r in con.execute("SELECT receiver_id FROM friend_requests WHERE sender_id=? AND status='pending'", (session["user_id"],)).fetchall()}
     items = ""
     for u in rows:
-        pic = '<img class="avatar" src="/uploads/' + html.escape(u["profile_pic"]) + '">' if u["profile_pic"] else ""
+        pic = '<img class="avatar" src=" ' + html.escape(u["profile_pic"]) + '">' if u["profile_pic"] else ""
         action = "Request sent" if u["id"] in sent else '<form method="post" action="/friend-request/' + str(u["id"]) + '"><button class="secondary">Add Friend</button></form>'
         items += '<div class="person">' + pic + '<b>' + html.escape(u["username"]) + '</b><br><a href="/dm/' + html.escape(u["username"]) + '">Message directly</a>' + action + '</div>'
     html_out = '<div class="card"><h2>Find People</h2><form><input name="q" value="' + html.escape(q) + '" placeholder="Username দিয়ে খুঁজুন"><button>Search</button></form>' + (items or "<p>কোনো ব্যবহারকারী পাওয়া যায়নি।</p>") + '</div>'
@@ -577,7 +584,7 @@ def friend_requests_page():
         rows = con.execute("SELECT f.id,u.username,u.profile_pic FROM friend_requests f JOIN users u ON u.id=f.sender_id WHERE f.receiver_id=? AND f.status='pending' ORDER BY f.id DESC", (session["user_id"],)).fetchall()
     items = ""
     for u in rows:
-        pic = '<img class="avatar" src="/uploads/' + html.escape(u["profile_pic"]) + '">' if u["profile_pic"] else ""
+        pic = '<img class="avatar" src=" ' + html.escape(u["profile_pic"]) + '">' if u["profile_pic"] else ""
         items += '<div class="person">' + pic + '<b>' + html.escape(u["username"]) + '</b><form method="post"><input type="hidden" name="request_id" value="' + str(u["id"]) + '"><button name="action" value="accept">Accept</button><button class="secondary" name="action" value="decline">Decline</button></form></div>'
     return render_template_string(PAGE, content='<div class="card"><h2>Friend Requests</h2>' + (items or "<p>কোনো নতুন Request নেই।</p>") + '</div>')
 
@@ -594,7 +601,7 @@ def inbox():
             data.append((u, last["body"] if last else ""))
     items = ""
     for u, body in data:
-        pic = '<img class="avatar" src="/uploads/' + html.escape(u["profile_pic"]) + '">' if u["profile_pic"] else ""
+        pic = '<img class="avatar" src=" ' + html.escape(u["profile_pic"]) + '">' if u["profile_pic"] else ""
         items += '<a class="person" href="/dm/' + html.escape(u["username"]) + '">' + pic + '<b>' + html.escape(u["username"]) + '</b><br>' + html.escape(body[:70]) + '</a>'
     return render_template_string(PAGE, content='<div class="card"><h2>Messenger Inbox</h2>' + (items or "<p>এখনো কোনো মেসেজ নেই। Find People থেকে কাউকে Message পাঠাও।</p>") + '</div>')
 
