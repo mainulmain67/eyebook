@@ -735,7 +735,11 @@ def api_messages(code):
                            (code, after)).fetchall()
     return jsonify([dict(row) for row in rows])
 
-
+@app.route("/ping")
+def ping():
+    with db() as con:
+        con.execute("SELECT 1").fetchone()
+    return "OK", 200
 setup()
 if __name__ == "__main__":
     print("Eyebook চালু হয়েছে: http://127.0.0.1:5000")
