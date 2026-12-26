@@ -402,4 +402,341 @@ def add_comment(post_id):
         with db() as con:
             post = con.execute("SELECT id FROM posts WHERE id=?", (post_id,)).fetchone()
             if post:
-                con.execute("INSERT INTO post_comments(post_id, user_
+                con.execute("INSERT INTO post_comments(post_id, user_id, body) VALUES(?,?,?)",
+                            (post_id, session["user_id"], body))
+    return redirect(url_for("feed"))
+
+
+@app.route("/post/<int:post_id>/delete", methods=["POST"])
+@login_required
+def delete_post(post_id):
+    with db() as con:
+        post = con.execute("SELECT image_file FROM posts WHERE id=? AND user_id=?", (post_id, session["user_id"])).fetchone()
+        if post:
+            con.execute("DELETE FROM post_comments WHERE post_id=?", (post_id,))
+            con.execute("DELETE FROM post_likes WHERE post_id=?", (post_id,))
+            con.execute("DELETE FROM posts WHERE id=?", (post_id,))
+            if post["image_file"] and not str(post["image_file"]).startswith("http"):
+                try:
+                    os.remove(os.path.join(UPLOAD_DIR, post["image_file"]))
+                except OSError:
+                    pass
+    return redirect(url_for("feed"))
+
+
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    if request.method == "POST":
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+        if not username or len(username) < 3 or len(username) > 24:
+            flash("Username ৩ থেকে ২৪ অক্ষরের মধ্যে হতে হবে।")
+        elif len(password) < 6:
+            flash("Password কমপক্ষে ৬ অক্ষরের হতে হবে।")
+        else:
+            try:
+                with db() as con:
+                    con.execute("INSERT INTO users(username,password_hash) VALUES(?,?)",
+                                (username, generate_password_hash(password)))
+                flash("Account তৈরি হয়েছে। এবার লগইন করো।")
+                return redirect(url_for("login"))
+            except (sqlite3.IntegrityError, psycopg2.IntegrityError):
+                flash("এই Username আগে থেকেই ব্যবহার করা হয়েছে।")
+    content = render_template_string(AUTH, heading="নতুন Account", action="Create Account",
+        other_text="আগে account আছে?", other_url="/login", other_link="Login")
+    return render_template_string(PAGE, content=content)
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+        with db() as con:
+            user = con.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+        if user and check_password_hash(user["password_hash"], password):
+            session.clear()
+            session["user_id"] = user["id"]
+            session["username"] = user["username"]
+            return redirect(url_for("feed"))
+        flash("Username অথবা Password সঠিক নয়।")
+    content = render_template_string(AUTH, heading="Eyebook Login", action="Login",
+        other_text="নতুন এখানে?", other_url="/register", other_link="Create Account")
+    return render_template_string(PAGE, content=content)
+
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+
+@app.route("/dm/<username>")
+@login_required
+def direct_chat(username):
+    with db() as con:
+        other = con.execute("SELECT id, username FROM users WHERE username=?", (username,)).fetchone()
+    if not other or other["id"] == session["user_id"]:
+        flash("ব্যবহারকারী পাওয়া যায়নি।")
+        return redirect(url_for("home"))
+    content = """
+    <div class="card">
+      <h2>ব্যক্তিগত Chat: {{ username }}</h2>
+      <div id="chatbox"></div>
+      <div id="sendrow">
+        <input id="message" maxlength="1000" placeholder="মেসেজ লেখো..." autocomplete="off">
+        <button onclick="sendMessage()">Send</button>
+      </div>
+      <p><a href="/">হোমে ফিরে যাও</a></p>
+    </div>
+    <script>
+    const other = {{ other_id|tojson }};
+    let lastId = 0;
+    async function loadMessages(){
+      try{
+        const r = await fetch('/api/dm/' + other + '?after=' + lastId);
+        if(!r.ok) return;
+        const data = await r.json();
+        const box = document.getElementById('chatbox');
+        for(const m of data){
+          const div=document.createElement('div');
+          div.className='msg ' + (m.sender_id === {{ my_id|tojson }} ? 'mine' : 'theirs');
+          const name=document.createElement('b'); name.textContent=m.username;
+          const body=document.createElement('div'); body.textContent=m.body;
+          const time=document.createElement('time'); time.textContent=m.created_at;
+          div.append(name,body,time); box.appendChild(div);
+          lastId=Math.max(lastId,m.id); box.scrollTop=box.scrollHeight;
+        }
+      }catch(e){}
+    }
+    async function sendMessage(){
+      const input=document.getElementById('message'), body=input.value.trim();
+      if(!body) return;
+      const r=await fetch('/api/dm/' + other,{method:'POST',
+        headers:{'Content-Type':'application/json'},body:JSON.stringify({body})});
+      if(r.ok){input.value='';loadMessages();}
+    }
+    document.getElementById('message').addEventListener('keydown',e=>{if(e.key==='Enter')sendMessage()});
+    loadMessages(); setInterval(loadMessages,1800);
+    </script>
+    """
+    return render_template_string(PAGE, content=render_template_string(
+        content, username=other["username"], other_id=other["id"], my_id=session["user_id"]))
+
+
+@app.route("/api/dm/<int:other_id>", methods=["GET", "POST"])
+@login_required
+def api_direct_messages(other_id):
+    my_id = session["user_id"]
+    with db() as con:
+        other = con.execute("SELECT id FROM users WHERE id=?", (other_id,)).fetchone()
+        if not other or other_id == my_id:
+            return jsonify({"error": "User not found"}), 404
+        if request.method == "POST":
+            data = request.get_json(silent=True) or {}
+            body = str(data.get("body", "")).strip()
+            if not body or len(body) > 1000:
+                return jsonify({"error": "Message must be 1-1000 characters"}), 400
+            con.execute("INSERT INTO direct_messages(sender_id,receiver_id,body) VALUES(?,?,?)",
+                        (my_id, other_id, body))
+            return jsonify({"ok": True})
+        try:
+            after = max(0, int(request.args.get("after", "0")))
+        except ValueError:
+            after = 0
+        rows = con.execute("""SELECT d.id,d.sender_id,d.receiver_id,d.body,d.created_at,u.username
+            FROM direct_messages d JOIN users u ON u.id=d.sender_id
+            WHERE ((d.sender_id=? AND d.receiver_id=?) OR
+                   (d.sender_id=? AND d.receiver_id=?)) AND d.id>?
+            ORDER BY d.id LIMIT 100""",
+            (my_id, other_id, other_id, my_id, after)).fetchall()
+    return jsonify([dict(row) for row in rows])
+
+
+@app.route("/uploads/<path:filename>")
+@login_required
+def uploaded_file(filename):
+    if filename.startswith("http"):
+        return redirect(filename)
+    return send_from_directory(UPLOAD_DIR, filename)
+
+
+@app.route("/profile", methods=["GET", "POST"])
+@login_required
+def profile():
+    if request.method == "POST":
+        filename = save_uploaded_image(request.files.get("photo"))
+        if not filename:
+            flash("JPG, PNG অথবা WEBP ছবি নির্বাচন করো।")
+            return redirect(url_for("profile"))
+        with db() as con:
+            con.execute("UPDATE users SET profile_pic=? WHERE id=?", (filename, session["user_id"]))
+    with db() as con:
+        u = con.execute("SELECT username,profile_pic FROM users WHERE id=?", (session["user_id"],)).fetchone()
+    pic = '<img class="avatar" style="width:90px;height:90px" src="' + html.escape(u["profile_pic"]) + '">' if u["profile_pic"] else ""
+    html_out = '<div class="card"><h2>My Profile</h2>' + pic + '<h3>' + html.escape(u["username"]) + '</h3><form method="post" enctype="multipart/form-data"><p>Profile Picture (সর্বোচ্চ ২ MB)</p><input type="file" name="photo" accept="image/*" required><button>ছবি আপলোড</button></form></div>'
+    return render_template_string(PAGE, content=html_out)
+
+
+@app.route("/people")
+@login_required
+def people():
+    q = request.args.get("q", "").strip()
+    with db() as con:
+        rows = con.execute("SELECT id,username,profile_pic FROM users WHERE username LIKE ? AND id!=? ORDER BY username LIMIT 40", ("%" + q + "%", session["user_id"])).fetchall()
+        sent = {r["receiver_id"] for r in con.execute("SELECT receiver_id FROM friend_requests WHERE sender_id=? AND status='pending'", (session["user_id"],)).fetchall()}
+    items = ""
+    for u in rows:
+        pic = '<img class="avatar" src="' + html.escape(u["profile_pic"]) + '">' if u["profile_pic"] else ""
+        action = "Request sent" if u["id"] in sent else '<form method="post" action="/friend-request/' + str(u["id"]) + '"><button class="secondary">Add Friend</button></form>'
+        items += '<div class="person">' + pic + '<b>' + html.escape(u["username"]) + '</b><br><a href="/dm/' + html.escape(u["username"]) + '">Message directly</a>' + action + '</div>'
+    html_out = '<div class="card"><h2>Find People</h2><form><input name="q" value="' + html.escape(q) + '" placeholder="Username দিয়ে খুঁজুন"><button>Search</button></form>' + (items or "<p>কোনো ব্যবহারকারী পাওয়া যায়নি।</p>") + '</div>'
+    return render_template_string(PAGE, content=html_out)
+
+
+@app.route("/friend-request/<int:user_id>", methods=["POST"])
+@login_required
+def send_friend_request(user_id):
+    me = session["user_id"]
+    if user_id != me:
+        with db() as con:
+            target = con.execute("SELECT id FROM users WHERE id=?", (user_id,)).fetchone()
+            old = con.execute("SELECT id,status FROM friend_requests WHERE sender_id=? AND receiver_id=?", (me, user_id)).fetchone()
+            if target and not old:
+                con.execute("INSERT INTO friend_requests(sender_id,receiver_id) VALUES(?,?)", (me, user_id))
+            elif target and old and old["status"] != "pending":
+                con.execute("UPDATE friend_requests SET status='pending' WHERE id=?", (old["id"],))
+    return redirect(url_for("people"))
+
+
+@app.route("/requests", methods=["GET", "POST"])
+@login_required
+def friend_requests_page():
+    if request.method == "POST":
+        rid = request.form.get("request_id", type=int)
+        action = request.form.get("action")
+        with db() as con:
+            req = con.execute("SELECT * FROM friend_requests WHERE id=? AND receiver_id=? AND status='pending'", (rid, session["user_id"])).fetchone()
+            if req and action == "accept":
+                a, b = sorted((req["sender_id"], req["receiver_id"]))
+                con.execute("INSERT OR IGNORE INTO friendships(user1_id,user2_id) VALUES(?,?)", (a, b))
+                con.execute("UPDATE friend_requests SET status='accepted' WHERE id=?", (rid,))
+            elif req and action == "decline":
+                con.execute("UPDATE friend_requests SET status='declined' WHERE id=?", (rid,))
+        return redirect(url_for("friend_requests_page"))
+    with db() as con:
+        rows = con.execute("SELECT f.id,u.username,u.profile_pic FROM friend_requests f JOIN users u ON u.id=f.sender_id WHERE f.receiver_id=? AND f.status='pending' ORDER BY f.id DESC", (session["user_id"],)).fetchall()
+    items = ""
+    for u in rows:
+        pic = '<img class="avatar" src="' + html.escape(u["profile_pic"]) + '">' if u["profile_pic"] else ""
+        items += '<div class="person">' + pic + '<b>' + html.escape(u["username"]) + '</b><form method="post"><input type="hidden" name="request_id" value="' + str(u["id"]) + '"><button name="action" value="accept">Accept</button><button class="secondary" name="action" value="decline">Decline</button></form></div>'
+    return render_template_string(PAGE, content='<div class="card"><h2>Friend Requests</h2>' + (items or "<p>কোনো নতুন Request নেই।</p>") + '</div>')
+
+
+@app.route("/inbox")
+@login_required
+def inbox():
+    me = session["user_id"]
+    with db() as con:
+        rows = con.execute("""
+            SELECT u.id, u.username, u.profile_pic, MAX(d.id) AS last_id
+            FROM direct_messages d
+            JOIN users u ON u.id = CASE WHEN d.sender_id=? THEN d.receiver_id ELSE d.sender_id END
+            WHERE d.sender_id=? OR d.receiver_id=?
+            GROUP BY u.id, u.username, u.profile_pic
+            ORDER BY last_id DESC
+        """, (me, me, me)).fetchall()
+        data = []
+        for u in rows:
+            last = con.execute("SELECT body FROM direct_messages WHERE (sender_id=? AND receiver_id=?) OR (sender_id=? AND receiver_id=?) ORDER BY id DESC LIMIT 1", (me, u["id"], u["id"], me)).fetchone()
+            data.append((u, last["body"] if last else ""))
+    items = ""
+    for u, body in data:
+        pic = '<img class="avatar" src="' + html.escape(u["profile_pic"]) + '">' if u["profile_pic"] else ""
+        items += '<a class="person" href="/dm/' + html.escape(u["username"]) + '">' + pic + '<b>' + html.escape(u["username"]) + '</b><br>' + html.escape(body[:70]) + '</a>'
+    return render_template_string(PAGE, content='<div class="card"><h2>Messenger Inbox</h2>' + (items or "<p>এখনো কোনো মেসেজ নেই। Find People থেকে কাউকে Message পাঠাও।</p>") + '</div>')
+
+
+@app.route("/create-room", methods=["POST"])
+@login_required
+def create_room():
+    alphabet = string.ascii_uppercase + string.digits
+    code = "".join(secrets.choice(alphabet) for _ in range(6))
+    return redirect(url_for("room", code=code))
+
+
+@app.route("/join-room", methods=["POST"])
+@login_required
+def join_room():
+    code = request.form.get("room_code", "").strip().upper()
+    if len(code) != 6 or not code.isalnum():
+        flash("রুম কোডটি ৬ অক্ষরের হতে হবে।")
+        return redirect(url_for("home"))
+    return redirect(url_for("room", code=code))
+
+
+@app.route("/room/<code>")
+@login_required
+def room(code):
+    if len(code) != 6 or not code.isalnum():
+        return redirect(url_for("home"))
+    content = """
+    <div class="card">
+      <h2>Eyebook Group Chat</h2>
+      <p>Room Code: <b>{{ code }}</b></p>
+      <div id="chatbox"></div>
+      <div id="sendrow"><input id="message" maxlength="1000" placeholder="মেসেজ লেখো...">
+      <button onclick="sendMessage()">Send</button></div>
+      <p><a href="/">হোমে ফিরে যাও</a></p>
+    </div>
+    <script>
+    const room={{ code|tojson }}; let lastId=0;
+    async function loadMessages(){
+      const r=await fetch('/api/messages/'+room+'?after='+lastId); if(!r.ok)return;
+      for(const m of await r.json()){
+        const d=document.createElement('div');d.className='msg';
+        const b=document.createElement('b');b.textContent=m.username+': ';
+        const s=document.createElement('span');s.textContent=m.body;
+        d.append(b,s);document.getElementById('chatbox').append(d);
+        lastId=Math.max(lastId,m.id);
+      }
+    }
+    async function sendMessage(){
+      const i=document.getElementById('message'),body=i.value.trim();if(!body)return;
+      const r=await fetch('/api/messages/'+room,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({body})});
+      if(r.ok){i.value='';loadMessages();}
+    }
+    loadMessages();setInterval(loadMessages,1800);
+    </script>"""
+    return render_template_string(PAGE, content=render_template_string(content, code=code))
+
+
+@app.route("/api/messages/<code>", methods=["GET", "POST"])
+@login_required
+def api_messages(code):
+    if len(code) != 6 or not code.isalnum():
+        return jsonify({"error": "Invalid room"}), 400
+    if request.method == "POST":
+        data = request.get_json(silent=True) or {}
+        body = str(data.get("body", "")).strip()
+        if not body or len(body) > 1000:
+            return jsonify({"error": "Message must be 1-1000 characters"}), 400
+        with db() as con:
+            con.execute("INSERT INTO messages(room_code,username,body) VALUES(?,?,?)",
+                        (code, session["username"], body))
+        return jsonify({"ok": True})
+    try:
+        after = max(0, int(request.args.get("after", "0")))
+    except ValueError:
+        after = 0
+    with db() as con:
+        rows = con.execute("""SELECT id,username,body,created_at FROM messages
+                              WHERE room_code=? AND id>? ORDER BY id LIMIT 100""",
+                           (code, after)).fetchall()
+    return jsonify([dict(row) for row in rows])
+
+
+setup()
+if __name__ == "__main__":
+    print("Eyebook চালু হয়েছে: http://127.0.0.1:5000")
+    app.run(host="0.0.0.0", port=5000, debug=False)
